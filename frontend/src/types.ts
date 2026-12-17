@@ -189,3 +189,36 @@ export type LogDetailData = {
   headers: LogHeadersRow;
   body: LogBodiesRow;
 };
+
+export type LogReplayResult = {
+  url: string;
+  method: string;
+  statusCode: number | null;
+  responseTimeMs: number;
+  responseHeaders: Record<string, string>;
+  responseBody: unknown;
+  error: string | null;
+};
+
+export type HourlyBucket = {
+  /** Local hour start, `YYYY-MM-DD HH:00` (X-Timezone). */
+  hour: string;
+  total: number;
+  error4xx: number;
+  error5xx: number;
+  slow: number;
+  avgMs: number;
+  p95Ms: number;
+};
+
+export type ErrorEndpointRow = {
+  path: string;
+  method: string;
+  total: number;
+  error4xx: number;
+  error5xx: number;
+  errorPct: number;
+  topStatus: number | null;
+  lastErrorAt: string | null;
+  sampleError: string | null;
+};

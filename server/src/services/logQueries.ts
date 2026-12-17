@@ -1,4 +1,4 @@
-import { and, asc, avg, count, desc, eq, gte, inArray, isNotNull, lt, lte, not, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, avg, count, desc, eq, gte, inArray, isNotNull, isNull, lt, lte, not, or, sql, type SQL } from "drizzle-orm";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import { moment } from "../lib/time";
 import { db } from "../db";
@@ -63,6 +63,8 @@ export type LogFilter = {
   callerSearch?: string;
   /** Only rows that have a linked caller. */
   hasCaller?: boolean;
+  /** Only rows without a linked caller. */
+  noCaller?: boolean;
   fromDate?: Date;
   toDate?: Date;
   /** Inclusive lower bound on response_time_ms */
@@ -181,6 +183,8 @@ function logWhereParts(filter: LogFilter) {
   }
   if (filter.hasCaller) {
     parts.push(isNotNull(apiLogs.callerId));
+  } else if (filter.noCaller) {
+    parts.push(isNull(apiLogs.callerId));
   }
   if (filter.callerSearch) {
     parts.push(
@@ -782,4 +786,115 @@ export async function queryCallerSummary(
     p95Ms: Math.round(Number(summary?.p95Ms ?? 0)),
     callers: callersMapped,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Hourly buckets + error summary (dashboard)
+// ---------------------------------------------------------------------------
+
+export type HourlyBucket = {
+  /** Local hour start in the request timezone, `YYYY-MM-DD HH:00`. */
+  hour: string;
+  total: number;
+  error4xx: number;
+  error5xx: number;
+  slow: number;
+  avgMs: number;
+  p95Ms: number;
+};
+
+/** Requests per local hour (request timezone) for the filtered range. */
+export async function queryHourly(
+  filter: LogFilter,
+  opts: { timeZone: string; slowMs: number },
+): Promise<HourlyBucket[]> {
+  const where = logWhereParts(filter);
+  const needsCallerJoin = Boolean(filter.callerSearch);
+  // Shift by the zone's UTC offset (minutes) rather than `AT TIME ZONE <name>`: browsers send legacy
+  // names (e.g. Asia/Calcutta) that the server's tz database may not know. Offset taken at range start.
+  const offsetMin = moment.tz(filter.fromDate ?? new Date(), opts.timeZone).utcOffset();
+  const hourExpr = sql<string>`to_char(date_trunc('hour', (${apiLogs.timestamp} AT TIME ZONE 'UTC') + make_interval(mins => ${offsetMin}::int)), 'YYYY-MM-DD HH24:00')`;
+  const base = db
+    .select({
+      hour: hourExpr,
+      total: sql<number>`count(*)::int`,
+      error4xx: sql<number>`count(*) FILTER (WHERE ${apiLogs.statusCode} >= 400 AND ${apiLogs.statusCode} < 500)::int`,
+      error5xx: sql<number>`count(*) FILTER (WHERE ${apiLogs.statusCode} >= 500)::int`,
+      slow: sql<number>`count(*) FILTER (WHERE ${apiLogs.responseTimeMs} >= ${opts.slowMs})::int`,
+      avgMs: sql<number>`coalesce(avg(${apiLogs.responseTimeMs}), 0)::float8`,
+      p95Ms: sql<number>`coalesce(percentile_cont(0.95) WITHIN GROUP (ORDER BY ${apiLogs.responseTimeMs}), 0)::float8`,
+    })
+    .from(apiLogs);
+  const rows = await (needsCallerJoin ? base.leftJoin(callers, eq(apiLogs.callerId, callers.id)) : base)
+    .where(where)
+    .groupBy(sql`1`)
+    .orderBy(sql`1`);
+  return rows.map((r) => ({
+    hour: String(r.hour),
+    total: Number(r.total ?? 0),
+    error4xx: Number(r.error4xx ?? 0),
+    error5xx: Number(r.error5xx ?? 0),
+    slow: Number(r.slow ?? 0),
+    avgMs: Math.round(Number(r.avgMs ?? 0)),
+    p95Ms: Math.round(Number(r.p95Ms ?? 0)),
+  }));
+}
+
+export type ErrorEndpointRow = {
+  path: string;
+  method: string;
+  total: number;
+  error4xx: number;
+  error5xx: number;
+  errorPct: number;
+  /** Most frequent error status on this endpoint. */
+  topStatus: number | null;
+  lastErrorAt: string | null;
+  /** A recent non-empty error message, if any. */
+  sampleError: string | null;
+};
+
+/** Endpoints (method + path) with 4xx / 5xx responses, worst first. */
+export async function queryErrorSummary(filter: LogFilter, opts?: { limit?: number }): Promise<ErrorEndpointRow[]> {
+  const limit = Math.min(Math.max(opts?.limit ?? 50, 1), 500);
+  const where = logWhereParts(filter);
+  const needsCallerJoin = Boolean(filter.callerSearch);
+  const isErr = sql`${apiLogs.statusCode} >= 400`;
+  const base = db
+    .select({
+      path: apiLogs.path,
+      method: apiLogs.method,
+      total: sql<number>`count(*)::int`,
+      error4xx: sql<number>`count(*) FILTER (WHERE ${apiLogs.statusCode} >= 400 AND ${apiLogs.statusCode} < 500)::int`,
+      error5xx: sql<number>`count(*) FILTER (WHERE ${apiLogs.statusCode} >= 500)::int`,
+      topStatus: sql<number | null>`mode() WITHIN GROUP (ORDER BY ${apiLogs.statusCode}) FILTER (WHERE ${isErr})`,
+      lastErrorAt: sql<string | null>`max(${apiLogs.timestamp}) FILTER (WHERE ${isErr})`,
+      sampleError: sql<string | null>`(array_agg(${apiLogs.errorMessage} ORDER BY ${apiLogs.timestamp} DESC) FILTER (WHERE ${isErr} AND ${apiLogs.errorMessage} <> ''))[1]`,
+    })
+    .from(apiLogs);
+  const rows = await (needsCallerJoin ? base.leftJoin(callers, eq(apiLogs.callerId, callers.id)) : base)
+    .where(where)
+    .groupBy(apiLogs.path, apiLogs.method)
+    .having(sql`count(*) FILTER (WHERE ${isErr}) > 0`)
+    .orderBy(
+      sql`count(*) FILTER (WHERE ${apiLogs.statusCode} >= 500) desc`,
+      sql`count(*) FILTER (WHERE ${isErr}) desc`,
+    )
+    .limit(limit);
+  return rows.map((r) => {
+    const total = Number(r.total ?? 0);
+    const e4 = Number(r.error4xx ?? 0);
+    const e5 = Number(r.error5xx ?? 0);
+    return {
+      path: r.path,
+      method: r.method,
+      total,
+      error4xx: e4,
+      error5xx: e5,
+      errorPct: total > 0 ? Math.round(((e4 + e5) / total) * 1000) / 10 : 0,
+      topStatus: r.topStatus == null ? null : Number(r.topStatus),
+      lastErrorAt: r.lastErrorAt ? new Date(r.lastErrorAt).toISOString() : null,
+      sampleError: r.sampleError ? String(r.sampleError).slice(0, 300) : null,
+    };
+  });
 }

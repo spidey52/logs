@@ -1,9 +1,11 @@
 import { createApp } from "./app";
 import "./db";
 import { startPruneAnalyticsJob } from "./jobs/pruneAnalytics";
+import { startRedisIngestJob } from "./jobs/redisIngest";
 
 const app = createApp();
 startPruneAnalyticsJob();
+startRedisIngestJob();
 
 export default {
   port: Number(process.env.PORT ?? 8080),

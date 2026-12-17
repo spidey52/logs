@@ -1,558 +1,141 @@
-import PeopleOutlineIcon from "@mui/icons-material/PeopleOutline";
-import RefreshIcon from "@mui/icons-material/Refresh";
-import SpeedOutlinedIcon from "@mui/icons-material/SpeedOutlined";
-import TimelineIcon from "@mui/icons-material/Timeline";
-import WarningAmberIcon from "@mui/icons-material/WarningAmber";
-import {
-  Box,
-  Button,
-  Card,
-  CardContent,
-  Chip,
-  CircularProgress,
-  MenuItem,
-  Stack,
-  TextField,
-  Typography,
-} from "@mui/material";
-import { alpha } from "@mui/material/styles";
-import type { GridColDef } from "@mui/x-data-grid";
-import { useQuery } from "@tanstack/react-query";
-import { shallow, useStore } from "@tanstack/react-store";
-import moment from "moment";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { fetchCallerSummary, listCallers } from "../api/client";
-import { DataGridTable } from "../components/DataGridTable";
-import { FlexibleDatePicker, type DateRangeValue } from "../components/FlexibleDatePicker";
-import { MultiSelect, type MultiSelectOption } from "../components/MultiSelect";
-import { PageHeader } from "../components/PageHeader";
-import { useProjectWorkspace } from "../hooks/useProjectWorkspace";
-import { useToastOnChange } from "../hooks/useToastOnChange";
-import { callerSummaryFetchKey, qk } from "../lib/queryKeys";
-import {
-  DEFAULT_SLOW_MIN_MS,
-  LOG_METHOD_OPTIONS,
-  patchCallerLogsFilters,
-  uiStore,
-} from "../store/uiStore";
-import type { Caller, CallerSummary, CallerSummaryRow } from "../types";
+// Caller logs: one row per caller for the picked days. How many calls, how many slow (from the picked threshold), the
+// errors, how many paths, and the times. A row opens API logs for that caller and those days; ⏱ opens only the slow ones.
+// The view is in the URL: ?from ?to ?slow ?method ?q ?sort ?order.
+import { useMemo } from 'react';
+import { ActionIcon, Alert, Group, Select, Text, Tooltip } from '@mantine/core';
+import { IconHourglass } from '@tabler/icons-react';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
+import { fetchCallerSummary } from '../api/client';
+import { DateFilter } from '../DateFilter';
+import { fmtInt, fmtMs, fmtPct } from '../format';
+import { useProjectWorkspace } from '../hooks/useProjectWorkspace';
+import { logsLink, rangeFromSearch, rangeParams } from '../lib/logsUrl';
+import { qk } from '../lib/queryKeys';
+import { DEFAULT_SLOW_MIN_MS, LOG_METHOD_OPTIONS } from '../store/uiStore';
+import { TableFooter, usePaged } from '../TableFooter';
+import type { Caller, CallerSummaryRow } from '../types';
+import { Filter, ListTable, MultiPick, NoProject, Refresh, Tile, errText, sortRows, type Col } from '../ui';
+import { goHref, setParams, useParams } from '../url';
 
-const METHOD_OPTIONS: MultiSelectOption[] = LOG_METHOD_OPTIONS.map((m) => ({
-  value: m,
-  label: m,
-}));
+export const SLOW_OPTIONS = [300, 500, 1000, 2000, 5000, 10000].map((v) => ({ value: String(v), label: `Slow ≥ ${fmtMs(v)}` }));
+export const slowFromSearch = (s: Record<string, string>) => {
+  const n = Number(s.slow);
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : DEFAULT_SLOW_MIN_MS;
+};
+export const methodsFromSearch = (s: Record<string, string>) => (s.method ?? '').split(',').filter((m) => (LOG_METHOD_OPTIONS as readonly string[]).includes(m));
 
-const THRESHOLD_PRESETS = [
-  { value: 500, label: "≥ 500 ms" },
-  { value: 1000, label: "≥ 1 s" },
-  { value: 2000, label: "≥ 2 s" },
-  { value: 5000, label: "≥ 5 s" },
-] as const;
-
-function formatInt(n: number): string {
-  return n.toLocaleString();
-}
-
-function formatPct(n: number): string {
-  return `${n}%`;
-}
-
-function StatCard({
-  title,
-  value,
-  subtitle,
-  icon,
-  accent,
-}: {
-  title: string;
-  value: string;
-  subtitle?: string;
-  icon: React.ReactNode;
-  accent: string;
-}) {
-  return (
-    <Card sx={{ alignSelf: "start" }}>
-      <CardContent sx={{ p: 1.5, "&:last-child": { pb: 1.5 } }}>
-        <Stack direction="row" spacing={1.25} alignItems="center">
-          <Box
-            sx={{
-              width: 32,
-              height: 32,
-              borderRadius: 1,
-              display: "grid",
-              placeItems: "center",
-              bgcolor: alpha(accent, 0.12),
-              color: accent,
-              flexShrink: 0,
-            }}
-          >
-            {icon}
-          </Box>
-          <Box sx={{ minWidth: 0, flex: 1 }}>
-            <Typography color="text.secondary" variant="caption" fontWeight={600} display="block" sx={{ lineHeight: 1.2 }}>
-              {title}
-            </Typography>
-            <Typography variant="subtitle1" sx={{ fontWeight: 800, letterSpacing: "-0.02em", lineHeight: 1.25 }}>
-              {value}
-            </Typography>
-            {subtitle ? (
-              <Typography variant="caption" color="text.secondary" sx={{ display: "block", lineHeight: 1.25 }}>
-                {subtitle}
-              </Typography>
-            ) : null}
-          </Box>
-        </Stack>
-      </CardContent>
-    </Card>
-  );
-}
-
-function applyCallerPicks(data: CallerSummary, picks: Caller[]): CallerSummary {
-  if (!picks.length) return data;
-  const ids = new Set(picks.map((c) => c.id));
-  const callers = data.callers.filter((c) => ids.has(c.callerId));
-  const totalRequests = callers.reduce((s, c) => s + c.total, 0);
-  const slowRequests = callers.reduce((s, c) => s + c.slow, 0);
-  const error4xx = callers.reduce((s, c) => s + c.error4xx, 0);
-  const error5xx = callers.reduce((s, c) => s + c.error5xx, 0);
-  const avgMs =
-    totalRequests > 0 ? Math.round(callers.reduce((s, c) => s + c.avgMs * c.total, 0) / totalRequests) : 0;
-  const p95Ms = callers.length ? Math.max(...callers.map((c) => c.p95Ms)) : 0;
-  return {
-    ...data,
-    callers,
-    totalRequests,
-    slowRequests,
-    error4xx,
-    error5xx,
-    callerCount: callers.length,
-    avgMs,
-    p95Ms,
-  };
-}
+const asCaller = (r: CallerSummaryRow): Caller => ({ id: r.callerId, projectId: '', name: r.name, identifier: r.identifier, email: null, metadata: {}, createdAt: '' });
 
 export function CallerLogsPage() {
   const { selected } = useProjectWorkspace();
-  const filters = useStore(uiStore, (s) => s.callerLogsFilters, shallow);
-  const [minMsInput, setMinMsInput] = useState(String(filters.minResponseTimeMs ?? DEFAULT_SLOW_MIN_MS));
-  const [page, setPage] = useState(0);
-  const [pageSize, setPageSize] = useState(50);
+  const s = useParams();
+  const { from, to } = rangeFromSearch(s);
+  const slow = slowFromSearch(s);
+  const methods = methodsFromSearch(s);
+  const q = (s.q ?? '').trim().toLowerCase();
+  const sort = { key: s.sort || 'total', desc: s.order ? s.order === 'desc' : s.sort !== 'name' };
 
-  const fetchKey = useMemo(
-    () =>
-      callerSummaryFetchKey({
-        dateFrom: filters.dateFrom,
-        dateTo: filters.dateMode === "single" ? filters.dateFrom : filters.dateTo,
-        methods: filters.methods,
-        minResponseTimeMs: filters.minResponseTimeMs,
-      }),
-    [filters.dateFrom, filters.dateTo, filters.dateMode, filters.methods, filters.minResponseTimeMs],
-  );
-
-  useEffect(() => {
-    setMinMsInput(String(filters.minResponseTimeMs));
-  }, [filters.minResponseTimeMs]);
-
-  useEffect(() => {
-    setPage(0);
-  }, [fetchKey, filters.callerPicks, pageSize, selected?.id]);
-
-  useEffect(() => {
-    if (filters.dateMode === "single" && filters.dateFrom !== filters.dateTo) {
-      patchCallerLogsFilters({ dateTo: filters.dateFrom });
-    }
-  }, [filters.dateMode, filters.dateFrom, filters.dateTo]);
-
-  const callersById = useRef(new Map<string, Caller>());
-  useEffect(() => {
-    for (const c of filters.callerPicks) callersById.current.set(c.id, c);
-  }, [filters.callerPicks]);
-
-  const callerIds = useMemo(() => filters.callerPicks.map((c) => c.id), [filters.callerPicks]);
-  const callerSelectedOptions = useMemo(
-    () =>
-      filters.callerPicks.map((c) => ({
-        value: c.id,
-        label: c.name,
-        description: c.identifier,
-      })),
-    [filters.callerPicks],
-  );
-
-  const loadCallerOptions = useCallback(
-    async (query: string): Promise<MultiSelectOption[]> => {
-      if (!selected) return [];
-      const { data } = await listCallers({
-        projectId: selected.id,
-        limit: 40,
-        search: query.trim() || undefined,
-      });
-      for (const c of data) callersById.current.set(c.id, c);
-      return data.map((c) => ({
-        value: c.id,
-        label: c.name,
-        description: c.identifier,
-      }));
-    },
-    [selected],
-  );
-
-  const summaryParams = useMemo(() => {
-    const dateFrom = filters.dateFrom;
-    const dateTo = filters.dateMode === "single" ? filters.dateFrom : filters.dateTo;
-    return {
-      dateFrom,
-      dateTo,
-      methods: filters.methods.length ? filters.methods.join(",") : undefined,
-      minResponseTimeMs: filters.minResponseTimeMs,
-      limit: 2000,
-    };
-  }, [filters.dateFrom, filters.dateTo, filters.dateMode, filters.methods, filters.minResponseTimeMs]);
-
-  const summaryQ = useQuery({
-    queryKey: selected ? qk.callerSummary(selected.id, fetchKey) : ["logs", "caller-summary", "__none"],
-    queryFn: () => fetchCallerSummary(selected!.apiKey, selected!.environment, summaryParams),
+  const key = `${from}|${to}|${slow}|${methods.join(',')}`;
+  const sumQ = useQuery({
+    queryKey: selected ? qk.callerSummary(selected.id, key) : ['logs', 'caller-summary', '__none'],
+    queryFn: () => fetchCallerSummary(selected!.apiKey, selected!.environment, { dateFrom: from, dateTo: to, minResponseTimeMs: slow, methods: methods.join(',') || undefined }),
     enabled: !!selected,
-    staleTime: 60_000,
+    placeholderData: keepPreviousData,
   });
 
-  const data = useMemo(() => {
-    if (!summaryQ.data) return undefined;
-    return applyCallerPicks(summaryQ.data, filters.callerPicks);
-  }, [summaryQ.data, filters.callerPicks]);
+  const rows = useMemo(() => {
+    const all = sumQ.data?.callers ?? [];
+    const shown = q ? all.filter((c) => `${c.name} ${c.identifier}`.toLowerCase().includes(q)) : all;
+    return sortRows(shown, sort, (r, k) => (k === 'name' ? r.name.toLowerCase() : (r[k as keyof CallerSummaryRow] as number)));
+  }, [sumQ.data, q, sort.key, sort.desc]); // eslint-disable-line react-hooks/exhaustive-deps
+  const paged = usePaged(rows, `${key}|${q}|${sort.key}|${sort.desc}`);
 
-  const err = summaryQ.error instanceof Error ? summaryQ.error.message : summaryQ.error ? String(summaryQ.error) : null;
-  useToastOnChange(err, "error");
+  if (!selected) return <NoProject />;
+  const d = sumQ.data;
+  const range = { dateFrom: from, dateTo: to, methods };
+  const open = (r: CallerSummaryRow, extra = {}) => goHref(logsLink({ ...range, callerPicks: [asCaller(r)], ...extra }));
+  const onSort = (k: string) => setParams({ sort: k === 'total' ? null : k, order: sort.key === k ? (sort.desc ? 'asc' : 'desc') : null });
 
-  const columns = useMemo<GridColDef<CallerSummaryRow>[]>(
-    () => [
-      {
-        field: "name",
-        headerName: "Caller",
-        flex: 1.4,
-        minWidth: 160,
-        renderCell: (p) => (
-          <Chip label={p.row.name} size="small" color="secondary" variant="outlined" sx={{ fontWeight: 700 }} />
-        ),
-      },
-      {
-        field: "total",
-        headerName: "Requests",
-        width: 110,
-        renderCell: (p) => (
-          <Typography variant="body2" sx={{ fontVariantNumeric: "tabular-nums", fontWeight: 700 }}>
-            {formatInt(p.row.total)}
-          </Typography>
-        ),
-      },
-      {
-        field: "slow",
-        headerName: "Slow",
-        width: 100,
-        renderCell: (p) => (
-          <Typography variant="body2" sx={{ fontVariantNumeric: "tabular-nums", fontWeight: 600 }}>
-            {formatInt(p.row.slow)}
-          </Typography>
-        ),
-      },
-      {
-        field: "slowPct",
-        headerName: "Slow %",
-        width: 90,
-        renderCell: (p) => (
-          <Typography variant="body2" sx={{ fontVariantNumeric: "tabular-nums" }}>
-            {formatPct(p.row.slowPct)}
-          </Typography>
-        ),
-      },
-      {
-        field: "error4xx",
-        headerName: "4xx",
-        width: 80,
-        renderCell: (p) => (
-          <Typography variant="body2" sx={{ fontVariantNumeric: "tabular-nums" }}>
-            {formatInt(p.row.error4xx)}
-          </Typography>
-        ),
-      },
-      {
-        field: "error5xx",
-        headerName: "5xx",
-        width: 80,
-        renderCell: (p) => (
-          <Typography variant="body2" sx={{ fontVariantNumeric: "tabular-nums", fontWeight: p.row.error5xx ? 700 : 400 }}>
-            {formatInt(p.row.error5xx)}
-          </Typography>
-        ),
-      },
-      {
-        field: "uniquePaths",
-        headerName: "Paths",
-        width: 90,
-        renderCell: (p) => (
-          <Typography variant="body2" sx={{ fontVariantNumeric: "tabular-nums" }}>
-            {formatInt(p.row.uniquePaths)}
-          </Typography>
-        ),
-      },
-      {
-        field: "avgMs",
-        headerName: "Avg",
-        width: 90,
-        renderCell: (p) => (
-          <Typography variant="body2" sx={{ fontVariantNumeric: "tabular-nums" }}>
-            {formatInt(p.row.avgMs)} ms
-          </Typography>
-        ),
-      },
-      {
-        field: "p95Ms",
-        headerName: "p95",
-        width: 90,
-        renderCell: (p) => (
-          <Typography variant="body2" sx={{ fontVariantNumeric: "tabular-nums" }}>
-            {formatInt(p.row.p95Ms)} ms
-          </Typography>
-        ),
-      },
-      {
-        field: "maxMs",
-        headerName: "Max",
-        width: 90,
-        renderCell: (p) => (
-          <Typography variant="body2" sx={{ fontVariantNumeric: "tabular-nums", fontWeight: 700 }}>
-            {formatInt(p.row.maxMs)} ms
-          </Typography>
-        ),
-      },
-    ],
-    [],
-  );
-
-  const dateValue = useMemo<DateRangeValue>(() => {
-    const from = moment(filters.dateFrom, "YYYY-MM-DD", true);
-    const to = moment(filters.dateTo, "YYYY-MM-DD", true);
-    const start = (from.isValid() ? from : moment()).startOf("day").toDate();
-    const end = (to.isValid() ? to : moment(start)).endOf("day").toDate();
-    return { start, end };
-  }, [filters.dateFrom, filters.dateTo]);
-
-  const onDateChange = useCallback((next: DateRangeValue) => {
-    patchCallerLogsFilters({
-      dateFrom: moment(next.start).format("YYYY-MM-DD"),
-      dateTo: moment(next.end).format("YYYY-MM-DD"),
-    });
-  }, []);
-
-  const onDateModeChange = useCallback((dateMode: "single" | "range") => {
-    if (dateMode === "single") {
-      const day = uiStore.state.callerLogsFilters.dateFrom;
-      patchCallerLogsFilters({ dateMode, dateFrom: day, dateTo: day });
-      return;
-    }
-    patchCallerLogsFilters({ dateMode });
-  }, []);
-
-  const onCallersChange = useCallback((ids: string[]) => {
-    patchCallerLogsFilters({
-      callerPicks: ids.map((id) => callersById.current.get(id)).filter((c): c is Caller => Boolean(c)),
-    });
-  }, []);
-
-  const applyMinMs = useCallback(
-    (raw: string) => {
-      const n = parseInt(raw.replace(/[^\d]/g, ""), 10);
-      if (!Number.isFinite(n) || n < 0) {
-        setMinMsInput(String(filters.minResponseTimeMs));
-        return;
-      }
-      patchCallerLogsFilters({ minResponseTimeMs: n });
-      setMinMsInput(String(n));
+  const cols: Col<CallerSummaryRow>[] = [
+    {
+      key: 'name',
+      label: 'Caller',
+      sort: 'name',
+      cell: (r) => (
+        <div style={{ minWidth: 0 }}>
+          <Text size="sm" fw={500} truncate>
+            {r.name}
+          </Text>
+          <Text size="xs" c="dimmed" className="mono" truncate>
+            {r.identifier}
+          </Text>
+        </div>
+      ),
     },
-    [filters.minResponseTimeMs],
-  );
-
-  const presetValue = THRESHOLD_PRESETS.some((p) => p.value === filters.minResponseTimeMs)
-    ? String(filters.minResponseTimeMs)
-    : "custom";
-
-  const slowPct =
-    data && data.totalRequests > 0 ? Math.round((data.slowRequests / data.totalRequests) * 1000) / 10 : 0;
-  const errorPct =
-    data && data.totalRequests > 0
-      ? Math.round(((data.error4xx + data.error5xx) / data.totalRequests) * 1000) / 10
-      : 0;
+    { key: 'total', label: 'Calls', num: true, sort: 'total', cell: (r) => fmtInt(r.total) },
+    {
+      key: 'slow',
+      label: `Slow ≥ ${fmtMs(slow)}`,
+      num: true,
+      sort: 'slow',
+      cell: (r) => (
+        <Group gap={4} justify="flex-end" wrap="nowrap">
+          <span className={r.slow ? 'warn-num' : 'zero'}>{fmtInt(r.slow)}</span>
+          {r.slow > 0 && (
+            <Tooltip label="Open only the slow calls">
+              <ActionIcon size="sm" variant="subtle" color="orange" className="row-act" aria-label="Open only the slow calls" onClick={() => open(r, { minMs: slow })}>
+                <IconHourglass size={13} />
+              </ActionIcon>
+            </Tooltip>
+          )}
+        </Group>
+      ),
+    },
+    { key: 'slowPct', label: 'Slow %', num: true, sort: 'slowPct', cell: (r) => <span className={r.slowPct ? undefined : 'zero'}>{fmtPct(r.slowPct)}</span> },
+    { key: 'error4xx', label: '4xx', num: true, sort: 'error4xx', cell: (r) => <span className={r.error4xx ? 'warn-num' : 'zero'}>{fmtInt(r.error4xx)}</span> },
+    { key: 'error5xx', label: '5xx', num: true, sort: 'error5xx', cell: (r) => <span className={r.error5xx ? 'bad-num' : 'zero'}>{fmtInt(r.error5xx)}</span> },
+    { key: 'uniquePaths', label: 'Paths', num: true, sort: 'uniquePaths', cell: (r) => fmtInt(r.uniquePaths) },
+    { key: 'avgMs', label: 'Avg', num: true, sort: 'avgMs', cell: (r) => fmtMs(r.avgMs) },
+    { key: 'p95Ms', label: 'p95', num: true, sort: 'p95Ms', cell: (r) => fmtMs(r.p95Ms) },
+    { key: 'maxMs', label: 'Max', num: true, sort: 'maxMs', cell: (r) => fmtMs(r.maxMs) },
+  ];
 
   return (
-    <Stack spacing={2} sx={{ flex: 1, minHeight: 0, height: "100%" }}>
-      <PageHeader title="Caller logs">
-        {selected ? (
-          <>
-            <FlexibleDatePicker
-              value={dateValue}
-              onChange={onDateChange}
-              mode={filters.dateMode}
-              onModeChange={onDateModeChange}
-              maxDate={moment().toDate()}
-              width={200}
-            />
-            <MultiSelect
-              label="Callers"
-              value={callerIds}
-              selectedOptions={callerSelectedOptions}
-              onChange={onCallersChange}
-              loadOptions={loadCallerOptions}
-              searchPlaceholder="Filter callers…"
-              width={180}
-              menuWidth={300}
-              disabled={!selected}
-            />
-            <MultiSelect
-              label="Methods"
-              options={METHOD_OPTIONS}
-              value={filters.methods}
-              onChange={(methods) => patchCallerLogsFilters({ methods })}
-              searchPlaceholder="Search methods"
-              width={130}
-              menuWidth={220}
-            />
-            <TextField
-              select
-              size="small"
-              label="Slow if"
-              value={presetValue}
-              onChange={(e) => {
-                const v = e.target.value;
-                if (v === "custom") return;
-                const n = Number(v);
-                patchCallerLogsFilters({ minResponseTimeMs: n });
-                setMinMsInput(String(n));
-              }}
-              sx={{ width: 130, "& .MuiOutlinedInput-root": { height: 36 } }}
-            >
-              {THRESHOLD_PRESETS.map((p) => (
-                <MenuItem key={p.value} value={String(p.value)}>
-                  {p.label}
-                </MenuItem>
-              ))}
-              <MenuItem value="custom">Custom…</MenuItem>
-            </TextField>
-            <TextField
-              size="small"
-              label="ms"
-              value={minMsInput}
-              onChange={(e) => setMinMsInput(e.target.value)}
-              onBlur={() => applyMinMs(minMsInput)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  applyMinMs(minMsInput);
-                }
-              }}
-              sx={{
-                width: 100,
-                "& .MuiOutlinedInput-root": { height: 36 },
-                "& .MuiInputBase-input": { fontSize: "0.8125rem", fontVariantNumeric: "tabular-nums" },
-              }}
-            />
-            <Button
-              variant="outlined"
-              startIcon={<RefreshIcon />}
-              onClick={() => void summaryQ.refetch()}
-              disabled={summaryQ.isFetching}
-              sx={{ borderRadius: 1, height: 36, flexShrink: 0 }}
-            >
-              Refresh
-            </Button>
-          </>
-        ) : null}
-      </PageHeader>
-
-      {!selected && (
-        <Typography variant="body2" color="text.secondary">
-          Choose a project in the top bar to load caller summary.
-        </Typography>
-      )}
-
-      {selected && summaryQ.isLoading && !data ? (
-        <Box sx={{ display: "grid", placeItems: "center", flex: 1 }}>
-          <CircularProgress size={28} />
-        </Box>
-      ) : null}
-
-      {selected && data ? (
-        <>
-          <Box
-            sx={{
-              display: "grid",
-              gridTemplateColumns: { xs: "1fr", sm: "1fr 1fr", lg: "repeat(4, minmax(0, 1fr))" },
-              gap: 1.25,
-              alignItems: "start",
-              flexShrink: 0,
-            }}
-          >
-            <StatCard
-              title="Requests"
-              value={formatInt(data.totalRequests)}
-              subtitle={`${formatInt(data.callerCount)} callers with traffic`}
-              icon={<TimelineIcon sx={{ fontSize: 18 }} />}
-              accent="#2563eb"
-            />
-            <StatCard
-              title="Slow requests"
-              value={`${formatInt(data.slowRequests)} / ${formatInt(data.totalRequests)}`}
-              subtitle={`${slowPct}% ≥ ${data.thresholdMs} ms`}
-              icon={<SpeedOutlinedIcon sx={{ fontSize: 18 }} />}
-              accent="#dc2626"
-            />
-            <StatCard
-              title="Errors"
-              value={`${formatInt(data.error4xx + data.error5xx)}`}
-              subtitle={`4xx ${formatInt(data.error4xx)} · 5xx ${formatInt(data.error5xx)} · ${errorPct}%`}
-              icon={<WarningAmberIcon sx={{ fontSize: 18 }} />}
-              accent="#ea580c"
-            />
-            <StatCard
-              title="Latency"
-              value={`${formatInt(data.avgMs)} ms`}
-              subtitle={`avg · p95 ${formatInt(data.p95Ms)} ms`}
-              icon={<PeopleOutlineIcon sx={{ fontSize: 18 }} />}
-              accent="#059669"
-            />
-          </Box>
-
-          <Stack direction="row" alignItems="center" justifyContent="space-between" sx={{ flexShrink: 0 }}>
-            <Typography variant="body2" fontWeight={700}>
-              Per caller ({data.callers.length})
-            </Typography>
-            {summaryQ.isFetching ? <CircularProgress size={16} /> : null}
-          </Stack>
-
-          <Box sx={{ flex: 1, minHeight: 0 }}>
-            <DataGridTable
-              rows={data.callers}
-              columns={columns}
-              getRowId={(row) => row.callerId}
-              loading={false}
-              emptyMessage="No caller-attributed traffic for these filters."
-              paginationMode="client"
-              sortingMode="client"
-              paginationModel={{ page, pageSize }}
-              onPaginationModelChange={(m) => {
-                setPageSize(m.pageSize);
-                setPage(m.page);
-              }}
-              pageSizeOptions={[25, 50, 100]}
-            />
-          </Box>
-        </>
-      ) : null}
-
-      {selected && !summaryQ.isLoading && !data && !err ? (
-        <Typography variant="body2" color="text.secondary">
-          No data for these filters.
-        </Typography>
-      ) : null}
-    </Stack>
+    <div className="page-fill">
+      <Group gap="xs" className="toolbar">
+        <div className="toolbar-title">Caller logs</div>
+        <div style={{ flex: 1 }} />
+        <DateFilter from={from} to={to} onChange={(f, t) => setParams(rangeParams(f, t))} />
+        <Filter q={s.q ?? ''} setQ={(v) => setParams({ q: v || null })} placeholder="Find a caller" w={190} />
+        <MultiPick label="Methods" allLabel="All methods" options={LOG_METHOD_OPTIONS} value={methods} onChange={(v) => setParams({ method: v.join(',') || null })} />
+        <Select size="xs" w={140} data={SLOW_OPTIONS} value={String(slow)} onChange={(v) => setParams({ slow: v === String(DEFAULT_SLOW_MIN_MS) ? null : v })} allowDeselect={false} aria-label="Slow from" />
+        <Refresh loading={sumQ.isFetching} at={sumQ.dataUpdatedAt} onClick={() => void sumQ.refetch()} />
+      </Group>
+      <div className="tiles">
+        <Tile label="Callers" value={d ? fmtInt(d.callerCount) : '…'} sub={d ? `${fmtInt(d.totalRequests)} calls with a caller` : ' '} />
+        <Tile label={`Slow (≥ ${fmtMs(slow)})`} value={d ? fmtInt(d.slowRequests) : '…'} tone={d?.slowRequests ? 'warn' : undefined} sub={d && d.totalRequests ? `${fmtPct((d.slowRequests / d.totalRequests) * 100)} of calls` : ' '} onClick={() => goHref(logsLink({ ...range, minMs: slow }))} />
+        <Tile label="Errors" value={d ? fmtInt(d.error4xx + d.error5xx) : '…'} tone={d?.error5xx ? 'bad' : undefined} sub={d ? `4xx ${fmtInt(d.error4xx)} · 5xx ${fmtInt(d.error5xx)}` : ' '} onClick={() => goHref(logsLink({ ...range, statusClass: 'errors' }))} />
+        <Tile label="Response time" value={d ? fmtMs(d.avgMs) : '…'} sub={d ? `average · p95 ${fmtMs(d.p95Ms)}` : ' '} />
+      </div>
+      {sumQ.error && <Alert color="red">{errText(sumQ.error)}</Alert>}
+      <ListTable
+        cols={cols}
+        rows={paged.rows}
+        rowKey={(r) => r.callerId}
+        onRow={(r) => open(r)}
+        rowLabel={(r) => `Open the logs of ${r.name}`}
+        sort={sort}
+        onSort={onSort}
+        busy={sumQ.isFetching && sumQ.isPlaceholderData}
+        empty={sumQ.isLoading ? 'Loading…' : q ? 'No caller matches.' : 'No calls with a caller on these days.'}
+        footer={
+          <TableFooter paged={paged} noun="callers" of={sumQ.data?.callers.length}>
+            <Text size="xs" c="dimmed" className="nowrap">
+              calls without a caller are not counted here · a row opens that caller's logs
+            </Text>
+          </TableFooter>
+        }
+      />
+    </div>
   );
 }

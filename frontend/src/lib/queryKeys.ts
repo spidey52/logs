@@ -17,6 +17,8 @@ export const qk = {
   logsPage: (projectId: string, filtersKey: string, sortKey: string, pageSize: number, offset: number) =>
     ["logs", "page", projectId, filtersKey, sortKey, pageSize, offset] as const,
   logDetail: (projectId: string, logId: string) => ["logs", "detail", projectId, logId] as const,
+  hourly: (projectId: string, key: string) => ["logs", "hourly", projectId, key] as const,
+  errorSummary: (projectId: string, key: string) => ["logs", "error-summary", projectId, key] as const,
 };
 
 export function logsFiltersKey(f: LogsFilters): string {
@@ -29,6 +31,14 @@ export function logsFiltersKey(f: LogsFilters): string {
     statusCodes: [...f.statusCodes].sort((a, b) => a - b),
     callerIds: [...f.callerPicks.map((c) => c.id)].sort(),
     excludePathPatterns: [...f.excludePathPatterns].sort(),
+    statusClass: f.statusClass,
+    minMs: f.minMs,
+    maxMs: f.maxMs,
+    pathContains: f.pathContains,
+    exactPath: f.exactPath,
+    traceId: f.traceId,
+    timeFrom: f.timeFrom,
+    timeTo: f.timeTo,
   });
 }
 

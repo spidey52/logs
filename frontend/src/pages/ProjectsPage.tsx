@@ -1,370 +1,203 @@
-import AddIcon from "@mui/icons-material/Add";
-import CheckIcon from "@mui/icons-material/Check";
-import ContentCopyIcon from "@mui/icons-material/ContentCopy";
-import DeleteOutlineIcon from "@mui/icons-material/DeleteOutline";
-import EditOutlinedIcon from "@mui/icons-material/EditOutlined";
-import KeyIcon from "@mui/icons-material/Key";
-import RefreshIcon from "@mui/icons-material/Refresh";
-import {
-  Button,
-  Chip,
-  Dialog,
-  DialogActions,
-  DialogContent,
-  DialogTitle,
-  FormControl,
-  FormControlLabel,
-  IconButton,
-  InputLabel,
-  MenuItem,
-  Select,
-  Stack,
-  Switch,
-  TextField,
-  Tooltip,
-  Typography,
-} from "@mui/material";
-import type { GridColDef } from "@mui/x-data-grid";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
-import {
-  createProject,
-  deleteProject,
-  regenerateProjectKey,
-  updateProject,
-} from "../api/client";
-import { DataGridTable } from "../components/DataGridTable";
-import { PageHeader } from "../components/PageHeader";
-import { useProjectWorkspace } from "../hooks/useProjectWorkspace";
-import { qk } from "../lib/queryKeys";
-import { toast } from "../store/toastStore";
-import type { Environment, Project } from "../types";
+// Projects: every project that sends logs, with its API key (the SDK sends it with each batch). New (?new=1) and edit
+// (?edit=<id>) open a dialog; a key can be copied or replaced; a project can be removed with all its logs.
+import { useState } from 'react';
+import { ActionIcon, Badge, Button, Group, Menu, Modal, SegmentedControl, Stack, Switch, Text, TextInput, Textarea } from '@mantine/core';
+import { IconDots, IconKey, IconPencil, IconPlus, IconTrash } from '@tabler/icons-react';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { createProject, deleteProject, regenerateProjectKey, updateProject } from '../api/client';
+import { EnvBadge } from '../badges';
+import { useProjectWorkspace } from '../hooks/useProjectWorkspace';
+import { qk } from '../lib/queryKeys';
+import { TableFooter, usePaged } from '../TableFooter';
+import type { Environment, Project } from '../types';
+import { Copy, Filter, ListTable, Refresh, When, confirm, done, fail, type Col } from '../ui';
+import { closeDialog, openDialog, setParams, useParams } from '../url';
 
-function EnvChip({ env }: { env: Environment }) {
+const mask = (k: string) => (k.length > 12 ? `${k.slice(0, 6)}…${k.slice(-4)}` : k);
+
+function ProjectModal({ project, onClose }: { project: Project | null; onClose: () => void }) {
+  const qc = useQueryClient();
+  const [name, setName] = useState(project?.name ?? '');
+  const [description, setDescription] = useState(project?.description ?? '');
+  const [environment, setEnvironment] = useState<Environment>(project?.environment ?? 'dev');
+  const [isActive, setActive] = useState(project?.isActive ?? true);
+  const save = useMutation({
+    mutationFn: () =>
+      project
+        ? updateProject(project.id, { name: name.trim(), description: description.trim(), environment, isActive })
+        : createProject({ name: name.trim(), description: description.trim() || undefined, environment }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: qk.projects });
+      done(project ? 'Project saved' : 'Project made; copy its key from the list');
+      onClose();
+    },
+    onError: fail,
+  });
   return (
-    <Chip
-      label={env}
-      size="small"
-      color={env === "production" ? "error" : "primary"}
-      variant={env === "production" ? "filled" : "outlined"}
-      sx={{ fontWeight: 700, textTransform: "capitalize" }}
-    />
+    <Modal opened onClose={onClose} title={<Text fw={600}>{project ? `Edit ${project.name}` : 'New project'}</Text>} centered>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (name.trim()) save.mutate();
+        }}
+      >
+        <Stack gap="sm">
+          <TextInput label="Name" value={name} onChange={(e) => setName(e.currentTarget.value)} required data-autofocus />
+          <Textarea label="Description" value={description} onChange={(e) => setDescription(e.currentTarget.value)} autosize minRows={2} />
+          <div>
+            <Text size="sm" fw={500} mb={4}>
+              Environment
+            </Text>
+            <SegmentedControl
+              data={[
+                { value: 'dev', label: 'Dev' },
+                { value: 'production', label: 'Production' },
+              ]}
+              value={environment}
+              onChange={(v) => setEnvironment(v as Environment)}
+            />
+          </div>
+          {project && <Switch label="Takes logs" description="Off: the API turns batches with this key away" checked={isActive} onChange={(e) => setActive(e.currentTarget.checked)} />}
+          <Group justify="flex-end" gap="xs">
+            <Button variant="default" onClick={onClose}>
+              Cancel
+            </Button>
+            <Button type="submit" loading={save.isPending} disabled={!name.trim()}>
+              {project ? 'Save' : 'Make the project'}
+            </Button>
+          </Group>
+        </Stack>
+      </form>
+    </Modal>
   );
 }
 
 export function ProjectsPage() {
+  const { projects, isFetching, refreshProjects, selected, setSelected } = useProjectWorkspace();
   const qc = useQueryClient();
-  const { projects, refreshProjects, setSelected, selected } = useProjectWorkspace();
+  const s = useParams();
+  const q = (s.q ?? '').trim().toLowerCase();
+  const rows = projects.filter((p) => !q || `${p.name} ${p.description} ${p.environment}`.toLowerCase().includes(q));
+  const paged = usePaged(rows, q);
+  const editing = s.edit ? (projects.find((p) => p.id === s.edit) ?? null) : null;
 
-  const [dialog, setDialog] = useState<null | { mode: "create" } | { mode: "edit"; project: Project }>(null);
-  const [name, setName] = useState("");
-  const [description, setDescription] = useState("");
-  const [environment, setEnvironment] = useState<Environment>("dev");
-  const [isActive, setIsActive] = useState(true);
-  const [deleteTarget, setDeleteTarget] = useState<Project | null>(null);
-  const [copiedProjectId, setCopiedProjectId] = useState<string | null>(null);
-  const [regenDoneProjectId, setRegenDoneProjectId] = useState<string | null>(null);
-
-  const invalidateProjects = () => {
-    void qc.invalidateQueries({ queryKey: qk.projects });
-    void qc.invalidateQueries({ queryKey: ["logs"] });
+  const regen = async (p: Project) => {
+    const ok = await confirm({ title: `New key for ${p.name}?`, body: 'The old key stops working at once: every service that sends logs with it must get the new one.', label: 'Make a new key', danger: true });
+    if (!ok) return;
+    try {
+      await regenerateProjectKey(p.id);
+      await qc.invalidateQueries({ queryKey: qk.projects });
+      done('New key made; copy it from the list');
+    } catch (e) {
+      fail(e);
+    }
+  };
+  const remove = async (p: Project) => {
+    const ok = await confirm({ title: `Delete ${p.name}?`, body: 'The project and all its logs and callers go for good. This cannot be undone.', label: 'Delete', danger: true });
+    if (!ok) return;
+    try {
+      await deleteProject(p.id);
+      if (selected?.id === p.id) setSelected(null);
+      await qc.invalidateQueries({ queryKey: qk.projects });
+      done(`${p.name} deleted`);
+    } catch (e) {
+      fail(e);
+    }
   };
 
-  const saveMut = useMutation({
-    mutationFn: async () => {
-      if (dialog?.mode === "create") {
-        return createProject({ name, description, environment });
-      }
-      if (dialog?.mode === "edit") {
-        return updateProject(dialog.project.id, { name, description, environment, isActive });
-      }
-      throw new Error("No dialog");
+  const cols: Col<Project>[] = [
+    {
+      key: 'name',
+      label: 'Project',
+      cell: (p) => (
+        <div style={{ minWidth: 0 }}>
+          <Group gap={6} wrap="nowrap">
+            <Text size="sm" fw={600} truncate>
+              {p.name}
+            </Text>
+            {selected?.id === p.id && (
+              <Badge size="xs" variant="light">
+                looking at
+              </Badge>
+            )}
+          </Group>
+          {p.description && (
+            <Text size="xs" c="dimmed" truncate>
+              {p.description}
+            </Text>
+          )}
+        </div>
+      ),
     },
-    onSuccess: (updated) => {
-      void invalidateProjects();
-      if (selected?.id === updated.id) setSelected(updated);
-      setDialog(null);
-      toast.success(dialog?.mode === "create" ? "Project created" : "Project updated");
+    { key: 'env', label: 'Environment', w: 120, cell: (p) => <EnvBadge env={p.environment} /> },
+    { key: 'active', label: 'Takes logs', w: 100, cell: (p) => (p.isActive ? <Badge size="sm" color="teal" variant="light">yes</Badge> : <Badge size="sm" color="gray" variant="light">off</Badge>) },
+    {
+      key: 'key',
+      label: 'API key',
+      w: 200,
+      cell: (p) => (
+        <Group gap={4} wrap="nowrap">
+          <span className="mono">{mask(p.apiKey)}</span>
+          <Copy value={p.apiKey} label="Copy the API key" />
+        </Group>
+      ),
     },
-    onError: (e) => toast.error(e instanceof Error ? e.message : "Save failed"),
-  });
-
-  const deleteMut = useMutation({
-    mutationFn: (id: string) => deleteProject(id),
-    onSuccess: () => {
-      void invalidateProjects();
-      setDeleteTarget(null);
-      toast.success("Project deleted");
+    { key: 'at', label: 'Made', w: 150, cell: (p) => <When t={p.createdAt} dim /> },
+    {
+      key: 'act',
+      label: '',
+      w: 44,
+      cell: (p) => (
+        <Menu position="bottom-end" withinPortal>
+          <Menu.Target>
+            <ActionIcon variant="subtle" color="gray" aria-label={`More for ${p.name}`}>
+              <IconDots size={16} />
+            </ActionIcon>
+          </Menu.Target>
+          <Menu.Dropdown>
+            <Menu.Item leftSection={<IconPencil size={14} />} onClick={() => openDialog({ edit: p.id })}>
+              Edit
+            </Menu.Item>
+            <Menu.Item leftSection={<IconKey size={14} />} onClick={() => void regen(p)}>
+              Make a new key
+            </Menu.Item>
+            <Menu.Divider />
+            <Menu.Item color="red" leftSection={<IconTrash size={14} />} onClick={() => void remove(p)}>
+              Delete
+            </Menu.Item>
+          </Menu.Dropdown>
+        </Menu>
+      ),
     },
-    onError: (e) => toast.error(e instanceof Error ? e.message : "Delete failed"),
-  });
-
-  const regenMut = useMutation({
-    mutationFn: (id: string) => regenerateProjectKey(id),
-    onError: (e) => toast.error(e instanceof Error ? e.message : "Regenerate failed"),
-  });
-
-  const openCreate = () => {
-    setName("");
-    setDescription("");
-    setEnvironment("dev");
-    setIsActive(true);
-    setDialog({ mode: "create" });
-  };
-
-  const openEdit = (p: Project) => {
-    setName(p.name);
-    setDescription(p.description);
-    setEnvironment(p.environment);
-    setIsActive(p.isActive);
-    setDialog({ mode: "edit", project: p });
-  };
-
-  const closeDialog = () => {
-    setDialog(null);
-    saveMut.reset();
-  };
-
-  const copyKey = async (p: Project) => {
-    await navigator.clipboard.writeText(p.apiKey);
-    setCopiedProjectId(p.id);
-    toast.success("API key copied");
-    window.setTimeout(() => {
-      setCopiedProjectId((cur) => (cur === p.id ? null : cur));
-    }, 2000);
-  };
-
-  const regen = (p: Project) => {
-    if (!confirm(`Regenerate API key for "${p.name}"? The old key stops working immediately.`)) return;
-    regenMut.mutate(p.id, {
-      onSuccess: async (key) => {
-        await invalidateProjects();
-        await navigator.clipboard.writeText(key);
-        setRegenDoneProjectId(p.id);
-        toast.success("New API key generated and copied");
-        window.setTimeout(() => {
-          setRegenDoneProjectId((cur) => (cur === p.id ? null : cur));
-        }, 2500);
-      },
-    });
-  };
-
-  const columns = useMemo<GridColDef<Project>[]>(
-    () => [
-      {
-        field: "name",
-        headerName: "Name",
-        flex: 1.2,
-        minWidth: 180,
-        renderCell: (params) => (
-          <Stack spacing={0.25} sx={{ py: 0.5, overflow: "hidden" }}>
-            <Typography fontWeight={700} variant="body2" noWrap>
-              {params.row.name}
-            </Typography>
-            {params.row.description ? (
-              <Typography variant="caption" color="text.secondary" noWrap>
-                {params.row.description}
-              </Typography>
-            ) : null}
-          </Stack>
-        ),
-      },
-      {
-        field: "environment",
-        headerName: "Environment",
-        width: 130,
-        renderCell: (params) => <EnvChip env={params.value} />,
-      },
-      {
-        field: "isActive",
-        headerName: "Active",
-        width: 100,
-        renderCell: (params) => (
-          <Chip
-            label={params.value ? "Yes" : "No"}
-            size="small"
-            color={params.value ? "success" : "default"}
-            variant={params.value ? "filled" : "outlined"}
-          />
-        ),
-      },
-      {
-        field: "apiKey",
-        headerName: "API key",
-        flex: 1,
-        minWidth: 200,
-        sortable: false,
-        renderCell: (params) => (
-          <Stack direction="row" alignItems="center" spacing={0.5} sx={{ overflow: "hidden" }}>
-            <Typography
-              variant="caption"
-              sx={{
-                fontFamily: "ui-monospace, monospace",
-                maxWidth: 200,
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-              }}
-            >
-              {params.row.apiKey.slice(0, 14)}…
-            </Typography>
-            <Tooltip title={copiedProjectId === params.row.id ? "Copied" : "Copy key"}>
-              <IconButton
-                size="small"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void copyKey(params.row);
-                }}
-                color={copiedProjectId === params.row.id ? "success" : "default"}
-                aria-label={copiedProjectId === params.row.id ? "Copied" : "Copy API key"}
-              >
-                {copiedProjectId === params.row.id ? <CheckIcon fontSize="small" /> : <ContentCopyIcon fontSize="small" />}
-              </IconButton>
-            </Tooltip>
-          </Stack>
-        ),
-      },
-      {
-        field: "actions",
-        headerName: "Actions",
-        width: 140,
-        sortable: false,
-        filterable: false,
-        align: "right",
-        headerAlign: "right",
-        renderCell: (params) => (
-          <Stack direction="row" spacing={0.25} justifyContent="flex-end" sx={{ width: "100%" }}>
-            <Tooltip title={regenDoneProjectId === params.row.id ? "New key copied" : "Regenerate key"}>
-              <IconButton
-                size="small"
-                color={regenDoneProjectId === params.row.id ? "success" : "warning"}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  regen(params.row);
-                }}
-                disabled={regenMut.isPending}
-                aria-label="Regenerate API key"
-              >
-                {regenDoneProjectId === params.row.id ? <CheckIcon fontSize="small" /> : <KeyIcon fontSize="small" />}
-              </IconButton>
-            </Tooltip>
-            <Tooltip title="Edit">
-              <IconButton
-                size="small"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  openEdit(params.row);
-                }}
-              >
-                <EditOutlinedIcon fontSize="small" />
-              </IconButton>
-            </Tooltip>
-            <Tooltip title="Delete">
-              <IconButton
-                size="small"
-                color="error"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setDeleteTarget(params.row);
-                }}
-              >
-                <DeleteOutlineIcon fontSize="small" />
-              </IconButton>
-            </Tooltip>
-          </Stack>
-        ),
-      },
-    ],
-    [copiedProjectId, regenDoneProjectId, regenMut.isPending],
-  );
+  ];
 
   return (
-    <Stack spacing={2} sx={{ flex: 1, minHeight: 0, height: "100%" }}>
-      <PageHeader title="Projects">
-        <Button
-          variant="outlined"
-          startIcon={<RefreshIcon />}
-          onClick={() => void refreshProjects()}
-          sx={{ borderRadius: 1 }}
-        >
-          Refresh list
-        </Button>
-        <Button variant="contained" startIcon={<AddIcon />} onClick={openCreate} sx={{ borderRadius: 1 }}>
+    <div className="page-fill">
+      <Group gap="xs" className="toolbar">
+        <div className="toolbar-title">Projects</div>
+        <div style={{ flex: 1 }} />
+        <Filter q={s.q ?? ''} setQ={(v) => setParams({ q: v || null })} placeholder="Find a project" w={200} />
+        <Refresh loading={isFetching} at={qc.getQueryState(qk.projects)?.dataUpdatedAt} onClick={() => void refreshProjects()} />
+        <Button size="xs" leftSection={<IconPlus size={14} />} onClick={() => openDialog({ new: '1' })}>
           New project
         </Button>
-      </PageHeader>
-
-      <DataGridTable
-        rows={projects}
-        columns={columns}
-        emptyMessage="No projects yet. Create one to obtain an API key."
-        pageSizeOptions={[25, 50]}
-        hideFooter={projects.length === 0}
+      </Group>
+      <ListTable
+        cols={cols}
+        rows={paged.rows}
+        rowKey={(p) => p.id}
+        onRow={(p) => setSelected(p)}
+        rowLabel={(p) => `Look at ${p.name}`}
+        empty={q ? 'No project matches.' : 'No projects yet.'}
+        footer={
+          <TableFooter paged={paged} noun="projects">
+            <Text size="xs" c="dimmed" className="nowrap">
+              a row makes it the project every page looks at
+            </Text>
+          </TableFooter>
+        }
       />
-
-      <Dialog open={!!dialog} onClose={closeDialog} fullWidth maxWidth="sm" PaperProps={{ sx: { borderRadius: 1 } }}>
-        <DialogTitle>{dialog?.mode === "create" ? "Create project" : "Edit project"}</DialogTitle>
-        <DialogContent>
-          <Stack spacing={2} sx={{ mt: 1 }}>
-            <TextField label="Name" value={name} onChange={(e) => setName(e.target.value)} fullWidth required />
-            <TextField
-              label="Description"
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-              fullWidth
-              multiline
-              minRows={2}
-            />
-            <FormControl fullWidth>
-              <InputLabel id="env-label">Environment</InputLabel>
-              <Select
-                labelId="env-label"
-                label="Environment"
-                value={environment}
-                onChange={(e) => setEnvironment(e.target.value as Environment)}
-              >
-                <MenuItem value="dev">dev</MenuItem>
-                <MenuItem value="production">production</MenuItem>
-              </Select>
-            </FormControl>
-            {dialog?.mode === "edit" && (
-              <FormControlLabel
-                control={<Switch checked={isActive} onChange={(e) => setIsActive(e.target.checked)} />}
-                label="Project active (ingest allowed)"
-              />
-            )}
-          </Stack>
-        </DialogContent>
-        <DialogActions sx={{ px: 3, pb: 2 }}>
-          <Button onClick={closeDialog}>Cancel</Button>
-          <Button
-            variant="contained"
-            onClick={() => saveMut.mutate()}
-            disabled={saveMut.isPending || name.trim().length < 3}
-          >
-            {saveMut.isPending ? "Saving…" : "Save"}
-          </Button>
-        </DialogActions>
-      </Dialog>
-
-      <Dialog open={!!deleteTarget} onClose={() => setDeleteTarget(null)} PaperProps={{ sx: { borderRadius: 1 } }}>
-        <DialogTitle>Delete project?</DialogTitle>
-        <DialogContent>
-          <Typography>
-            This removes <strong>{deleteTarget?.name}</strong> and related callers / logs (cascade).
-          </Typography>
-        </DialogContent>
-        <DialogActions>
-          <Button onClick={() => setDeleteTarget(null)}>Cancel</Button>
-          <Button
-            color="error"
-            variant="contained"
-            onClick={() => deleteTarget && deleteMut.mutate(deleteTarget.id)}
-            disabled={deleteMut.isPending}
-          >
-            Delete
-          </Button>
-        </DialogActions>
-      </Dialog>
-    </Stack>
+      {(s.new === '1' || editing) && <ProjectModal key={editing?.id ?? 'new'} project={editing} onClose={() => closeDialog({ new: null, edit: null })} />}
+    </div>
   );
 }

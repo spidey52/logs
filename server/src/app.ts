@@ -8,21 +8,25 @@ import { newApiKey } from "./lib/apiKey";
 import { decodeCursor } from "./lib/cursor";
 import { clientIp } from "./lib/http";
 import { newId } from "./lib/ids";
-import { partitionLogHeaders } from "./lib/logHeaders";
 import { now, resolveRequestTimezone } from "./lib/time";
+import { replayPassword } from "./lib/env";
 import { queryCallersPage } from "./services/callerQueries";
+import { ingestLogBatch, ingestLogItem } from "./services/logIngest";
 import {
   averageResponseTime,
   countLogs,
   countLogsSinceStartOfDay,
   distinctPaths,
   queryCallerSummary,
+  queryErrorSummary,
+  queryHourly,
   queryLogsPage,
   querySlowSummary,
   statusCodeDistribution as fetchStatusCodeDistribution,
   type LogFilter,
   type LogListSort,
 } from "./services/logQueries";
+import { replayLogRequest } from "./services/logReplay";
 import { queryAnalyticsRange, analyticsTimezone } from "./jobs/pruneAnalytics";
 import {
   buildLogsListQuerySchema,
@@ -42,54 +46,6 @@ import {
 import { z } from "zod";
 import { moment } from "./lib/time";
 
-async function insertLogExtras(
-  logId: string,
-  b: {
-    requestHeaders?: Record<string, unknown>;
-    responseHeaders?: Record<string, unknown>;
-    requestBody?: unknown;
-    responseBody?: unknown;
-  },
-): Promise<void> {
-  const p = partitionLogHeaders(b.requestHeaders, b.responseHeaders);
-  if (p.hasAny) {
-    await db.insert(apiLogHeaders).values({
-      id: newId(),
-      logId,
-      ...p.columns,
-      requestHeadersExtra: p.requestHeadersExtra,
-      responseHeadersExtra: p.responseHeadersExtra,
-      createdAt: now(),
-    });
-  }
-  if (b.requestBody != null) {
-    await db.insert(apiLogBodies).values({
-      id: newId(),
-      logId,
-      requestBody: b.requestBody,
-      responseBody: b.responseBody ?? null,
-      createdAt: now(),
-    });
-  } else if (b.responseBody != null) {
-    await db.insert(apiLogBodies).values({
-      id: newId(),
-      logId,
-      requestBody: null,
-      responseBody: b.responseBody,
-      createdAt: now(),
-    });
-  }
-}
-
-async function assertCaller(projectId: string, callerId: string | null): Promise<string | null> {
-  if (!callerId) return null;
-  const [row] = await db
-    .select({ id: callers.id })
-    .from(callers)
-    .where(and(eq(callers.id, callerId), eq(callers.projectId, projectId)))
-    .limit(1);
-  return row?.id ?? null;
-}
 
 export function createApp() {
   const app = new Hono();
@@ -310,34 +266,23 @@ export function createApp() {
     const parsed = await parseJson(c, logIngestBodySchema);
     if (parsed instanceof Response) return parsed;
 
-    const {
-      requestHeaders,
-      responseHeaders,
-      requestBody,
-      responseBody,
-      callerId: rawCaller,
-      ipAddress,
-      userAgent,
-      ...logFields
-    } = parsed;
-
-    const callerId = await assertCaller(projectId, rawCaller);
-    if (rawCaller && !callerId) return c.json({ error: "invalid_caller_id" }, 400);
-
-    const logId = newId();
-    const ts = now();
-    await db.insert(apiLogs).values({
-      id: logId,
-      projectId,
-      environment,
-      ...logFields,
-      ipAddress: ipAddress ?? clientIp(c),
-      userAgent: userAgent ?? c.req.header("user-agent") ?? "",
-      callerId,
-      timestamp: ts,
-    });
-    await insertLogExtras(logId, { requestHeaders, responseHeaders, requestBody, responseBody });
-    return c.json({ data: { id: logId, timestamp: ts } }, 201);
+    try {
+      const result = await ingestLogItem({
+        projectId,
+        environment,
+        item: parsed,
+        defaults: {
+          ipAddress: clientIp(c),
+          userAgent: c.req.header("user-agent") ?? "",
+        },
+      });
+      return c.json({ data: result }, 201);
+    } catch (e) {
+      if (e instanceof Error && e.message === "invalid_caller_id") {
+        return c.json({ error: "invalid_caller_id" }, 400);
+      }
+      throw e;
+    }
   });
 
   logs.post("/batch", async (c) => {
@@ -346,87 +291,19 @@ export function createApp() {
     const payload = await parseJson(c, logBatchBodySchema);
     if (payload instanceof Response) return payload;
 
-    const createCallers = !!payload.createCallers;
-    const errors: string[] = [];
-    let ok = 0;
-    let fail = 0;
+    const data = await ingestLogBatch({
+      projectId,
+      environment,
+      logs: payload.logs,
+      createCallers: !!payload.createCallers,
+      defaults: {
+        ipAddress: clientIp(c),
+        userAgent: c.req.header("user-agent") ?? "",
+      },
+    });
 
-    for (const item of payload.logs) {
-      try {
-        const {
-          callerIdentifier,
-          callerName,
-          requestHeaders,
-          responseHeaders,
-          requestBody,
-          responseBody,
-          callerId: rawCaller,
-          ipAddress,
-          userAgent,
-          ...logFields
-        } = item;
-
-        let callerId: string | null = rawCaller;
-        if (createCallers && callerIdentifier) {
-          const [ex] = await db
-            .select()
-            .from(callers)
-            .where(and(eq(callers.identifier, callerIdentifier), eq(callers.projectId, projectId)))
-            .limit(1);
-          if (ex) {
-            callerId = ex.id;
-          } else if (callerName) {
-            const row = {
-              id: newId(),
-              projectId,
-              name: callerName,
-              identifier: callerIdentifier,
-              email: null as string | null,
-              metadata: {} as Record<string, unknown>,
-              createdAt: now(),
-            };
-            try {
-              await db.insert(callers).values(row);
-              callerId = row.id;
-            } catch {
-              callerId = null;
-            }
-          } else {
-            callerId = null;
-          }
-        } else if (callerId) {
-          const v = await assertCaller(projectId, callerId);
-          if (!v) {
-            fail++;
-            errors.push("invalid_caller_id");
-            continue;
-          }
-          callerId = v;
-        }
-
-        const logId = newId();
-        const ts = now();
-        await db.insert(apiLogs).values({
-          id: logId,
-          projectId,
-          environment,
-          ...logFields,
-          ipAddress: ipAddress ?? clientIp(c),
-          userAgent: userAgent ?? c.req.header("user-agent") ?? "",
-          callerId,
-          timestamp: ts,
-        });
-        await insertLogExtras(logId, { requestHeaders, responseHeaders, requestBody, responseBody });
-        ok++;
-      } catch (e) {
-        fail++;
-        errors.push(e instanceof Error ? e.message : String(e));
-      }
-    }
-
-    const data = { successCount: ok, failedCount: fail, total: payload.logs.length, ...(errors.length ? { errors } : {}) };
-    if (fail > 0) {
-      if (ok === 0) return c.json({ data }, 500);
+    if (data.failedCount > 0) {
+      if (data.successCount === 0) return c.json({ data }, 500);
       return c.json({ data }, 206);
     }
     return c.json({ data }, 201);
@@ -536,8 +413,6 @@ export function createApp() {
       minResponseTimeMs,
       excludePathContains: _excludePathContains,
       excludeExactPaths: _excludeExactPaths,
-      excludePaths: _excludePaths,
-      excludePathPrefixes: _excludePathPrefixes,
       ...filterRest
     } = q;
     // Hide/skip filters are applied in the UI; summary returns the full endpoint set.
@@ -575,6 +450,32 @@ export function createApp() {
       thresholdMs: minResponseTimeMs ?? 1000,
       limit: Math.min(Math.max(limit || 2000, 1), 5000),
     });
+    return c.json({ data });
+  });
+
+  /** Requests per local hour (X-Timezone) for the filtered range; `slowMs` (default 1000) marks slow. */
+  logs.get("/hourly", async (c) => {
+    const projectId = c.get("projectId");
+    const environment = c.get("environment");
+    const tz = resolveRequestTimezone(c.req.header("X-Timezone"));
+    const q = parseQuery(c, buildLogsListQuerySchema(tz));
+    if (q instanceof Response) return q;
+    const { limit: _l, offset: _o, withCount: _w, sort: _s, date: _d, dateFrom: _df, dateTo: _dt, environment: _e, slowMs, ...filterRest } = q;
+    const filter: LogFilter = { projectId, environment, ...filterRest };
+    const data = await queryHourly(filter, { timeZone: tz, slowMs: slowMs ?? 1000 });
+    return c.json({ data });
+  });
+
+  /** Endpoints with 4xx / 5xx responses for the filtered range, 5xx-heavy first. */
+  logs.get("/error-summary", async (c) => {
+    const projectId = c.get("projectId");
+    const environment = c.get("environment");
+    const tz = resolveRequestTimezone(c.req.header("X-Timezone"));
+    const q = parseQuery(c, buildLogsListQuerySchema(tz));
+    if (q instanceof Response) return q;
+    const { limit, offset: _o, withCount: _w, sort: _s, date: _d, dateFrom: _df, dateTo: _dt, environment: _e, slowMs: _sm, ...filterRest } = q;
+    const filter: LogFilter = { projectId, environment, ...filterRest };
+    const data = await queryErrorSummary(filter, { limit: c.req.query("limit") ? limit : 50 });
     return c.json({ data });
   });
 
@@ -661,6 +562,48 @@ export function createApp() {
         body: b ?? null,
       },
     });
+  });
+
+  /** Re-fire the logged request with the same method, URL, headers, and body. */
+  logs.post("/:id/replay", async (c) => {
+    const projectId = c.get("projectId");
+    const environment = c.get("environment");
+    const idParse = uuidParam.safeParse(c.req.param("id"));
+    if (!idParse.success) return c.json({ error: "validation_error", issues: idParse.error.flatten() }, 400);
+    const id = idParse.data;
+
+    const replayBodySchema = z.object({
+      /** Required — must match server replay password before the outbound call is made. */
+      password: z.string().min(1),
+      /** Optional absolute origin override, e.g. `https://staging.api.example.com` */
+      baseUrl: z.string().url().optional().nullable(),
+    });
+
+    const parsed = await parseJson(c, replayBodySchema);
+    if (parsed instanceof Response) return parsed;
+
+    if (parsed.password !== replayPassword()) {
+      return c.json({ error: "invalid_password" }, 401);
+    }
+
+    const [row] = await db
+      .select()
+      .from(apiLogs)
+      .where(and(eq(apiLogs.id, id), eq(apiLogs.projectId, projectId), eq(apiLogs.environment, environment)))
+      .limit(1);
+    if (!row) return c.json({ error: "not_found" }, 404);
+
+    const [h] = await db.select().from(apiLogHeaders).where(eq(apiLogHeaders.logId, id)).limit(1);
+    const [b] = await db.select().from(apiLogBodies).where(eq(apiLogBodies.logId, id)).limit(1);
+
+    const data = await replayLogRequest({
+      log: row,
+      headers: h ?? null,
+      body: b ?? null,
+      baseUrl: parsed.baseUrl,
+    });
+
+    return c.json({ data });
   });
 
   logs.get("/:id", async (c) => {

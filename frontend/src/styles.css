@@ -1,0 +1,144 @@
+/* API Logs. Layout rules (the user's, as in pg-bus, Hostlens and db-watch): view state in the URL; one toolbar line and
+   nothing above it; the page never scrolls, only the table (tinted sticky header, footer); the overview fills the page. */
+:root {
+  --al-good: #2f9e5b;
+  --al-bad: #d03b3b;
+  --al-warn: #c27c0e;
+  --al-bar: #2a78d6;
+  --al-ghost: rgba(11, 11, 11, 0.09);
+  --al-wash: rgba(11, 11, 11, 0.04);
+  --table-head-bg: var(--mantine-color-gray-1);
+  --table-head-fg: var(--mantine-color-gray-7);
+  --table-foot-bg: var(--mantine-color-gray-0);
+}
+[data-mantine-color-scheme='dark'] {
+  --al-good: #3fb46c;
+  --al-bad: #e5534b;
+  --al-warn: #e0a24a;
+  --al-bar: #3987e5;
+  --al-ghost: rgba(255, 255, 255, 0.1);
+  --al-wash: rgba(255, 255, 255, 0.05);
+  --table-head-bg: var(--mantine-color-dark-6);
+  --table-head-fg: var(--mantine-color-dark-1);
+  --table-foot-bg: var(--mantine-color-dark-7);
+}
+
+/* The page never scrolls: the app bar stays, and only the table (or the page's own body) scrolls. */
+.main-fill { height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
+.page-fill { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: var(--mantine-spacing-sm); }
+.page-scroll { flex: 1; min-height: 0; overflow: auto; }
+/* one line where it fits; a narrow window wraps it rather than cutting off a filter */
+.toolbar { flex-shrink: 0; flex-wrap: wrap; row-gap: 8px; min-width: 0; }
+.toolbar-title { font-size: 16px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+
+/* Tables: a header that reads as a header (tinted, small caps), a footer that stays at the bottom of the box */
+.table-fill { position: relative; flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; }
+.table-fill thead { z-index: 1; }
+.table-fill > .mantine-Table-table, .table-fill > table { flex: 0 0 auto; }
+/* cells stay on one line: a narrow window scrolls the table sideways instead of squeezing badges and ids */
+.table-fill td { white-space: nowrap; }
+.table-fill td.wrap-cell { white-space: normal; }
+.mantine-Badge-root { flex-shrink: 0; min-width: max-content; }
+.mantine-Table-thead .mantine-Table-th { background: var(--table-head-bg); color: var(--table-head-fg); font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap; border-bottom: 1px solid var(--mantine-color-default-border); }
+.th-sort { cursor: pointer; user-select: none; }
+.th-sort:hover { color: var(--mantine-color-text); }
+.th-sort .sort-ic { display: inline-flex; vertical-align: -2px; margin-left: 2px; opacity: 0.35; }
+.th-sort.on .sort-ic { opacity: 1; color: var(--mantine-color-blue-filled); }
+.table-foot { position: sticky; bottom: 0; left: 0; z-index: 2; margin-top: auto; padding: 6px 10px; background: var(--table-foot-bg); border-top: 1px solid var(--mantine-color-default-border); }
+.table-busy { opacity: 0.55; transition: opacity 0.15s; }
+.num { font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+.row-click { cursor: pointer; }
+.row-click:focus-visible { outline: 2px solid var(--mantine-color-blue-filled); outline-offset: -2px; }
+/* a button that shows only while the row is under the pointer (skip this path, hide this endpoint) */
+.row-act { opacity: 0; transition: opacity 0.1s; }
+tr:hover .row-act, .row-act:focus-visible { opacity: 1; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
+.nowrap { white-space: nowrap; }
+.wrap-cell { white-space: normal; word-break: break-word; }
+.path-cell { max-width: 0; width: 45%; }
+.path-cell .path { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.zero { color: var(--mantine-color-dimmed); }
+.bad-num { color: var(--al-bad); font-weight: 650; }
+.warn-num { color: var(--al-warn); font-weight: 650; }
+
+/* Tiles: one row of figures */
+.tiles { flex-shrink: 0; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: var(--mantine-spacing-xs); }
+.tile { display: block; padding: 8px 10px; border: 1px solid var(--mantine-color-default-border); border-radius: var(--mantine-radius-sm); background: var(--mantine-color-body); min-width: 0; text-align: left; color: inherit; font: inherit; }
+button.tile, a.tile { cursor: pointer; text-decoration: none; }
+button.tile:hover, a.tile:hover { border-color: var(--mantine-color-blue-filled); }
+.tile .t-label { font-size: 12px; color: var(--mantine-color-dimmed); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tile .t-value { font-size: 20px; font-weight: 650; line-height: 1.3; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tile .t-sub { font-size: 11.5px; color: var(--mantine-color-dimmed); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tile.bad .t-value { color: var(--al-bad); }
+.tile.warn .t-value { color: var(--al-warn); }
+.tile.good .t-value { color: var(--al-good); }
+
+/* Overview: tiles, then charts and lists that fill the page */
+.ov-grid { flex: 1; min-height: 0; display: grid; gap: var(--mantine-spacing-sm); grid-template-columns: repeat(6, minmax(0, 1fr)); grid-template-rows: minmax(170px, 0.85fr) minmax(0, 1fr); }
+.ov-grid .span-2 { grid-column: span 2; }
+.ov-grid .span-3 { grid-column: span 3; }
+.card { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+.card-body { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.card-title { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card-scroll { flex: 1; min-height: 0; overflow: auto; margin: 0 calc(var(--mantine-spacing-sm) * -1); }
+@media (max-width: 1100px) {
+  .page-fill.dash { overflow: auto; }
+  .ov-grid { flex: none; grid-template-columns: minmax(0, 1fr); grid-template-rows: none; grid-auto-rows: 260px; }
+  .ov-grid .span-2, .ov-grid .span-3 { grid-column: auto; }
+  .tiles { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* a list inside a card: one line each, the figure under it, the whole row opens the logs behind it */
+.list-row { display: block; width: 100%; padding: 5px var(--mantine-spacing-sm); border-top: 1px solid var(--mantine-color-default-border); min-width: 0; }
+.list-row:first-child { border-top: 0; }
+.list-row:hover { background: var(--mantine-color-default-hover); }
+.list-row .l-main { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.list-row .l-sub { font-size: 11.5px; color: var(--mantine-color-dimmed); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: flex; gap: 6px; align-items: center; }
+
+/* bar charts: a column per hour or day; a faint bar behind is yesterday (or the comparison) */
+.bars { flex: 1; min-height: 0; display: flex; align-items: stretch; gap: 3px; }
+.bars .col { position: relative; flex: 1; min-width: 3px; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; border-radius: 2px; }
+.bars .col.click { cursor: pointer; }
+.bars .col:hover { background: var(--al-wash); }
+.bars .ghost { position: absolute; bottom: 0; left: 0; right: 0; background: var(--al-ghost); border-radius: 2px 2px 0 0; }
+.bars .bar { position: relative; width: 64%; min-height: 0; border-radius: 2px 2px 0 0; opacity: 0.85; }
+.bars .col:hover .bar { opacity: 1; }
+.bars .bar.now { opacity: 0.55; }
+.bars-axis { display: flex; gap: 3px; color: var(--mantine-color-dimmed); font-size: 10.5px; padding-top: 3px; font-variant-numeric: tabular-nums; }
+.bars-axis span { flex: 1; min-width: 3px; text-align: center; white-space: nowrap; overflow: visible; }
+.legend { display: inline-flex; gap: 12px; font-size: 12px; color: var(--mantine-color-dimmed); white-space: nowrap; }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+
+/* one stacked bar of shares (2xx / 3xx / 4xx / 5xx) */
+.share { display: flex; height: 10px; border-radius: 3px; overflow: hidden; background: var(--al-wash); }
+.share > span { min-width: 2px; }
+
+/* blocks of code and JSON */
+.code-block { margin: 0; padding: 10px 12px; max-height: 50vh; overflow: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.5; background: var(--mantine-color-default-hover); border: 1px solid var(--mantine-color-default-border); border-radius: var(--mantine-radius-sm); white-space: pre; }
+.code-block.wrap { white-space: pre-wrap; word-break: break-word; }
+.kv { display: grid; grid-template-columns: 130px minmax(0, 1fr); gap: 6px 14px; font-size: 13px; margin: 0; }
+.kv dt { color: var(--mantine-color-dimmed); }
+.kv dd { margin: 0; min-width: 0; word-break: break-word; }
+.sec-title { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--mantine-color-dimmed); margin-bottom: 6px; }
+
+/* the Filters panel */
+.fp-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px 20px; }
+.fp-grid .full { grid-column: 1 / -1; }
+.fp-sec { min-width: 0; }
+.fp-sec .sec-title { margin-bottom: 6px; }
+@media (max-width: 640px) { .fp-grid { grid-template-columns: minmax(0, 1fr); } }
+
+/* the applied filters next to the title: one line, scrolls sideways */
+.chips-line { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.chips-line::-webkit-scrollbar { display: none; }
+.chips-line > * { flex-shrink: 0; }
+
+/* ⌘K */
+.cmd-item { display: block; width: 100%; padding: 6px 10px; border-radius: 6px; }
+.cmd-item.active { background: var(--mantine-color-default-hover); box-shadow: inset 2px 0 0 var(--mantine-color-blue-filled); }
+.cmd-ic { display: inline-flex; color: var(--mantine-color-dimmed); flex: none; }
+.cmd-hint { display: inline-flex; align-items: center; gap: 8px; height: 30px; padding: 0 8px 0 10px; border: 1px solid var(--mantine-color-default-border); border-radius: var(--mantine-radius-sm); color: var(--mantine-color-dimmed); font-size: 13px; white-space: nowrap; }
+.cmd-hint:hover { border-color: var(--mantine-color-blue-filled); }
+
+/* the API status dot in the header */
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; }

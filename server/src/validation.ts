@@ -137,7 +137,7 @@ const logIngestRaw = z.object(logIngestFields);
 
 export const logIngestBodySchema = logIngestRaw.transform(normalizeLogIngest);
 
-const logBatchItemRaw = z
+export const logBatchItemSchema = z
   .object({
     ...logIngestFields,
     caller_identifier: z.string().optional(),
@@ -152,9 +152,11 @@ const logBatchItemRaw = z
     };
   });
 
+export type LogBatchItem = z.infer<typeof logBatchItemSchema>;
+
 export const logBatchBodySchema = z.object({
   createCallers: z.boolean().optional(),
-  logs: z.array(logBatchItemRaw).min(1),
+  logs: z.array(logBatchItemSchema).min(1),
 });
 
 const logSortFieldSchema = z.enum([
@@ -169,6 +171,8 @@ const logSortFieldSchema = z.enum([
 const logSortOrderSchema = z.enum(["asc", "desc"]);
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 const SEARCH_FIELD_VALUES = ["path", "ip", "userAgent", "error", "host", "service", "requestId", "traceId"] as const;
 type SearchField = (typeof SEARCH_FIELD_VALUES)[number];
@@ -208,6 +212,17 @@ const logsListQueryRaw = z
     caller_search: z.string().optional(),
     hasCaller: withCountQuery,
     has_caller: withCountQuery,
+    /** Only rows without a linked caller. */
+    noCaller: withCountQuery,
+    no_caller: withCountQuery,
+    /** Time of day (HH:mm) on the first day of the range — inclusive start. */
+    timeFrom: z.string().optional(),
+    time_from: z.string().optional(),
+    /** Time of day (HH:mm) on the last day of the range — exclusive end. */
+    timeTo: z.string().optional(),
+    time_to: z.string().optional(),
+    /** Latency threshold used by summaries (hourly / error summary) for "slow". */
+    slowMs: z.coerce.number().int().min(0).max(600_000).optional(),
     statusCode: z.string().optional(),
     statusCodes: z.string().optional(),
     status_codes: z.string().optional(),
@@ -226,6 +241,15 @@ const logsListQueryRaw = z
       const v = data[key];
       if (v && !DATE_RE.test(v)) {
         ctx.addIssue({ code: z.ZodIssueCode.custom, message: `${key} must be YYYY-MM-DD`, path: [key] });
+      }
+    }
+    for (const [key, alias] of [
+      ["timeFrom", "time_from"],
+      ["timeTo", "time_to"],
+    ] as const) {
+      const v = data[key] ?? data[alias];
+      if (v && !TIME_RE.test(v)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: `${key} must be HH:mm`, path: [key] });
       }
     }
     for (const [key, alias] of [
@@ -289,8 +313,21 @@ export function buildLogsListQuerySchema(timeZone: string) {
     const rangeStart = fromDay.isSameOrBefore(toDay, "day") ? fromDay : toDay;
     const rangeEnd = fromDay.isSameOrBefore(toDay, "day") ? toDay : fromDay;
     // Inclusive calendar days as [startOf(from), startOf(to+1)) — avoids end-of-day ms gaps.
-    const fromDate = rangeStart.clone().startOf("day").toDate();
-    const toDateExclusive = rangeEnd.clone().add(1, "day").startOf("day").toDate();
+    // Optional time of day narrows the start (inclusive) and the end (exclusive).
+    const timeFromRaw = q.timeFrom ?? q.time_from;
+    const timeToRaw = q.timeTo ?? q.time_to;
+    const atTime = (day: typeof rangeStart, hhmm: string) => {
+      const [h, m] = hhmm.split(":").map(Number);
+      return day.clone().startOf("day").hour(h!).minute(m!);
+    };
+    const fromDate = (timeFromRaw && TIME_RE.test(timeFromRaw)
+      ? atTime(rangeStart, timeFromRaw)
+      : rangeStart.clone().startOf("day")
+    ).toDate();
+    const toDateExclusive = (timeToRaw && TIME_RE.test(timeToRaw) && timeToRaw !== "00:00"
+      ? atTime(rangeEnd, timeToRaw)
+      : rangeEnd.clone().add(1, "day").startOf("day")
+    ).toDate();
 
     const filter: {
       environment?: string;
@@ -312,6 +349,8 @@ export function buildLogsListQuerySchema(timeZone: string) {
       callerIds?: string[];
       callerSearch?: string;
       hasCaller?: boolean;
+      noCaller?: boolean;
+      slowMs?: number;
       statusCode?: number;
       statusCodeMin?: number;
       statusCodeMax?: number;
@@ -382,6 +421,8 @@ export function buildLogsListQuerySchema(timeZone: string) {
     }
     if (callerSearchRaw?.trim()) filter.callerSearch = callerSearchRaw.trim();
     if (q.hasCaller || q.has_caller) filter.hasCaller = true;
+    if (q.noCaller || q.no_caller) filter.noCaller = true;
+    if (q.slowMs != null) filter.slowMs = q.slowMs;
 
     if (statusCodesStr?.trim()) {
       const nums = statusCodesStr

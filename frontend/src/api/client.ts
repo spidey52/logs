@@ -1,5 +1,5 @@
 import axios, { type AxiosError } from "axios";
-import type { ApiLog, Caller, CallerSummary, Environment, LogDetailData, LogsAnalytics, LogsStats, Project, SlowSummary } from "../types";
+import type { ApiLog, Caller, CallerSummary, Environment, ErrorEndpointRow, HourlyBucket, LogDetailData, LogReplayResult, LogsAnalytics, LogsStats, Project, SlowSummary } from "../types";
 
 const api = axios.create({
   baseURL: import.meta.env.VITE_API_URL || "",
@@ -224,6 +224,57 @@ export async function fetchLogDetail(
 ): Promise<LogDetailData> {
   const { data } = await api.get<{ data: LogDetailData }>(`/api/v1/logs/${id}/details`, {
     headers: logHeaders(apiKey, environment),
+  });
+  return data.data;
+}
+
+export async function replayLog(
+  apiKey: string,
+  environment: Environment,
+  id: string,
+  opts: { password: string; baseUrl?: string },
+): Promise<LogReplayResult> {
+  const { data } = await api.post<{ data: LogReplayResult }>(
+    `/api/v1/logs/${id}/replay`,
+    {
+      password: opts.password,
+      ...(opts.baseUrl ? { baseUrl: opts.baseUrl } : {}),
+    },
+    { headers: logHeaders(apiKey, environment) },
+  );
+  return data.data;
+}
+
+function cleanParams(params: Record<string, string | number | undefined>): Record<string, string | number> {
+  const query: Record<string, string | number> = {};
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== "") query[k] = v;
+  }
+  return query;
+}
+
+/** Requests per local hour; accepts the same filters as the logs list plus `slowMs`. */
+export async function fetchHourly(
+  apiKey: string,
+  environment: Environment,
+  params: Record<string, string | number | undefined>,
+): Promise<HourlyBucket[]> {
+  const { data } = await api.get<{ data: HourlyBucket[] }>("/api/v1/logs/hourly", {
+    headers: logHeaders(apiKey, environment),
+    params: cleanParams(params),
+  });
+  return data.data;
+}
+
+/** Endpoints with 4xx / 5xx responses, 5xx-heavy first. */
+export async function fetchErrorSummary(
+  apiKey: string,
+  environment: Environment,
+  params: Record<string, string | number | undefined>,
+): Promise<ErrorEndpointRow[]> {
+  const { data } = await api.get<{ data: ErrorEndpointRow[] }>("/api/v1/logs/error-summary", {
+    headers: logHeaders(apiKey, environment),
+    params: cleanParams(params),
   });
   return data.data;
 }

@@ -63,6 +63,21 @@ On server start a background job (see `server/src/jobs/pruneAnalytics.ts`):
 | `PRUNE_JOB_INTERVAL_MS` | `3600000` | Job cadence |
 | `PRUNE_JOB_ENABLED` | on | Set `0` / `false` to disable |
 
+### Redis → DB ingest
+
+When `REDIS_URL` is set, the server also runs a worker (`server/src/jobs/redisIngest.ts`) that **BRPOP**s per-project queues and inserts directly into Postgres (same path as HTTP ingest).
+
+Queue key (matches SDK): `api-logs:batch:{environment}:{sha256(apiKey)[0..16]}`
+
+| Env | Default | Meaning |
+|-----|---------|---------|
+| `REDIS_URL` | — | Required to enable Redis ingest |
+| `REDIS_INGEST_ENABLED` | on | Set `0` / `false` to disable |
+| `REDIS_INGEST_BATCH_SIZE` | `100` | Extra items drained after each BRPOP |
+| `REDIS_INGEST_PROJECT_REFRESH_MS` | `30000` | How often to reload active projects / queue keys |
+
+SDK services enqueue to Redis. By default the SDK also HTTP-flushes (`autoFlush: true`); set `autoFlush: false` when this server worker should own ingest.
+
 Primary keys are **UUID v7** (time-ordered), generated in the app.
 
 ## Layout
