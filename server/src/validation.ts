@@ -1,5 +1,7 @@
+import { BodyError, readJsonBody } from "./lib/body";
 import type { Context } from "hono";
 import { z } from "zod";
+import { MAX_LIVE_MINUTES } from "./services/liveMode";
 import type { LogSortField } from "./services/logQueries";
 import { moment } from "./lib/time";
 
@@ -17,8 +19,9 @@ export function queryRecord(c: Context): Record<string, string> {
 export async function parseJson<S extends z.ZodTypeAny>(c: Context, schema: S): Promise<z.infer<S> | Response> {
   let raw: unknown;
   try {
-    raw = await c.req.json();
-  } catch {
+    raw = await readJsonBody(c);
+  } catch (e) {
+    if (e instanceof BodyError) return c.json({ error: e.message }, e.status);
     return c.json({ error: "invalid_json" }, 400);
   }
   const r = schema.safeParse(raw);
@@ -106,6 +109,8 @@ const logIngestFields = {
   response_headers: z.record(z.string(), z.unknown()).optional(),
   request_body: z.unknown().optional(),
   response_body: z.unknown().optional(),
+  /** When the request happened, for rows uploaded later in bulk; without it the arrival time is used. */
+  timestamp: z.string().datetime({ offset: true }).nullish(),
 };
 
 function normalizeLogIngest(b: z.infer<typeof logIngestRaw>) {
@@ -130,6 +135,7 @@ function normalizeLogIngest(b: z.infer<typeof logIngestRaw>) {
     responseHeaders: b.response_headers,
     requestBody: b.request_body,
     responseBody: b.response_body,
+    timestamp: b.timestamp ? new Date(b.timestamp) : undefined,
   };
 }
 
@@ -153,6 +159,9 @@ export const logBatchItemSchema = z
   });
 
 export type LogBatchItem = z.infer<typeof logBatchItemSchema>;
+
+/** `minutes: 0` stops live mode */
+export const liveModeBody = z.object({ minutes: z.number().int().min(0).max(MAX_LIVE_MINUTES) });
 
 export const logBatchBodySchema = z.object({
   createCallers: z.boolean().optional(),

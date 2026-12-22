@@ -234,6 +234,7 @@ export async function ingestLogBatch(opts: {
       callerId: _rawCaller,
       ipAddress,
       userAgent,
+      timestamp: happenedAt,
       ...logFields
     } = item;
 
@@ -247,7 +248,8 @@ export async function ingestLogBatch(opts: {
       ipAddress: ipAddress ?? defaults?.ipAddress ?? "",
       userAgent: userAgent ?? defaults?.userAgent ?? "",
       callerId: caller.id,
-      timestamp: ts,
+      // a sender's clock may run ahead: never store a time later than the arrival
+      timestamp: happenedAt && happenedAt < ts ? happenedAt : ts,
     });
 
     const p = partitionLogHeaders(requestHeaders, responseHeaders);

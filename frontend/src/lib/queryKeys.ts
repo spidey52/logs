@@ -8,6 +8,7 @@ export const PAGE_SIZE_OPTIONS = [25, 50, 100, 200] as const;
 export const qk = {
   projects: ["projects"] as const,
   health: ["health"] as const,
+  live: (projectId: string) => ["live", projectId] as const,
   logsStats: (projectId: string) => ["logs", "stats", projectId] as const,
   logPaths: (projectId: string) => ["logs", "paths", projectId] as const,
   logsAnalytics: (projectId: string, rangeKey: string) => ["logs", "analytics", projectId, rangeKey] as const,

@@ -47,6 +47,20 @@ export async function healthCheck(): Promise<boolean> {
   }
 }
 
+/** msLeft 0 = off; started = the uploader has picked it up. */
+export type LiveState = { msLeft: number; started: boolean };
+
+export async function fetchLive(apiKey: string, environment: Environment): Promise<LiveState> {
+  const { data } = await api.get<{ data: LiveState }>("/api/v1/logs/live", { headers: logHeaders(apiKey, environment) });
+  return data.data;
+}
+
+/** 0 minutes turns live mode off. */
+export async function setLiveMinutes(apiKey: string, environment: Environment, minutes: number): Promise<LiveState> {
+  const { data } = await api.post<{ data: LiveState }>("/api/v1/logs/live", { minutes }, { headers: logHeaders(apiKey, environment) });
+  return data.data;
+}
+
 export async function listProjects(env?: Environment): Promise<Project[]> {
   const { data } = await api.get<{ data: Project[] }>("/api/v1/projects", {
     params: env ? { environment: env } : undefined,

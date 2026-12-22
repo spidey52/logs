@@ -11,6 +11,7 @@ import { newId } from "./lib/ids";
 import { now, resolveRequestTimezone } from "./lib/time";
 import { replayPassword } from "./lib/env";
 import { queryCallersPage } from "./services/callerQueries";
+import { liveState, setLive, tellUploader } from "./services/liveMode";
 import { ingestLogBatch, ingestLogItem } from "./services/logIngest";
 import {
   averageResponseTime,
@@ -34,6 +35,7 @@ import {
   callerListQuery,
   callerUpdateBody,
   environmentSchema,
+  liveModeBody,
   logBatchBodySchema,
   logIngestBodySchema,
   parseJson,
@@ -304,9 +306,17 @@ export function createApp() {
 
     if (data.failedCount > 0) {
       if (data.successCount === 0) return c.json({ data }, 500);
-      return c.json({ data }, 206);
+      return c.json({ data: { ...data, liveMsLeft: tellUploader(projectId) } }, 206);
     }
-    return c.json({ data }, 201);
+    return c.json({ data: { ...data, liveMsLeft: tellUploader(projectId) } }, 201);
+  });
+
+  logs.get("/live", (c) => c.json({ data: liveState(c.get("projectId")) }));
+
+  logs.post("/live", async (c) => {
+    const body = await parseJson(c, liveModeBody);
+    if (body instanceof Response) return body;
+    return c.json({ data: setLive(c.get("projectId"), body.minutes) });
   });
 
   logs.get("/", async (c) => {

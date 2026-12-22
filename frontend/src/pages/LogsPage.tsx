@@ -9,6 +9,7 @@ import { useStore } from '@tanstack/react-store';
 import { countLogs, fetchLogPaths, listCallers, listLogs } from '../api/client';
 import { MethodBadge, MsBadge, StatusBadge } from '../badges';
 import { ActiveFilterChips } from '../components/ActiveFilterChips';
+import { LiveButton, useLive } from '../components/LiveButton';
 import { LogsFilterButton } from '../components/LogsFilterPanel';
 import type { Option } from '../components/TypeaheadAdd';
 import { DateFilter } from '../DateFilter';
@@ -49,17 +50,20 @@ export function LogsPage() {
   const sortStr = `${sortKey}:${desc ? 'desc' : 'asc'}`;
   const sp = useServerPage(`${selected?.id}|${fkey}|${sortStr}`);
 
+  const live = useLive(selected);
   const listQ = useQuery({
     queryKey: selected ? qk.logsPage(selected.id, fkey, sortStr, sp.size, sp.offset) : ['logs', 'page', '__none'],
     queryFn: () => listLogs(selected!.apiKey, selected!.environment, { ...params, limit: sp.size, offset: sp.offset, sort: sortKey, order: desc ? 'desc' : 'asc' }),
     enabled: !!selected,
     placeholderData: keepPreviousData,
+    refetchInterval: live.until ? 5_000 : false,
   });
   const countQ = useQuery({
     queryKey: selected ? ['logs', 'count', selected.id, fkey] : ['logs', 'count', '__none'],
     queryFn: () => countLogs(selected!.apiKey, selected!.environment, params),
     enabled: !!selected,
     staleTime: 30_000,
+    refetchInterval: live.until ? 5_000 : false,
   });
 
   const loadCallers = useCallback(
@@ -144,6 +148,7 @@ export function LogsPage() {
         <DateFilter from={filters.dateFrom} to={filters.dateTo} onChange={(dateFrom, dateTo) => patch({ dateFrom, dateTo })} />
         <Filter q={filters.search} setQ={(v) => patch({ search: v })} placeholder="Search path, IP, agent…" w={210} />
         <LogsFilterButton value={filters} onApply={(f) => setFilters(f)} loadCallers={loadCallers} loadSkipPatterns={loadSkipPatterns} />
+        <LiveButton project={selected} live={live} />
         <Refresh loading={listQ.isFetching} at={listQ.dataUpdatedAt} onClick={reload} />
         <CopyButton value={window.location.href} timeout={1500}>
           {({ copied, copy }) => (

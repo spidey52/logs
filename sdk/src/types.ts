@@ -22,6 +22,8 @@ export type ApiLogBatchItem = {
   response_headers?: Record<string, unknown>;
   request_body?: unknown;
   response_body?: unknown;
+  /** ISO time of the request; send it when uploading later. Default: the server's arrival time. */
+  timestamp?: string;
 };
 
 export type ApiLogEnvironment = "dev" | "production";

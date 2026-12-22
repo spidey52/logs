@@ -76,7 +76,15 @@ Queue key (matches SDK): `api-logs:batch:{environment}:{sha256(apiKey)[0..16]}`
 | `REDIS_INGEST_BATCH_SIZE` | `100` | Extra items drained after each BRPOP |
 | `REDIS_INGEST_PROJECT_REFRESH_MS` | `30000` | How often to reload active projects / queue keys |
 
-SDK services enqueue to Redis. By default the SDK also HTTP-flushes (`autoFlush: true`); set `autoFlush: false` when this server worker should own ingest.
+SDK services enqueue to Redis. By default the SDK also uploads over HTTP (`autoFlush: true`); set `autoFlush: false` to only queue, and run an `ApiLogCollector` in one worker process or this server job.
+
+### Bulk upload (SDK 1.1.0)
+
+- Uploads every `flushIntervalMs` (default 60 s, or a function that is asked again every 5 s), or as soon as `batchSize` rows (500) wait.
+- Bodies are gzipped (`compress`, default on). **Update the server first**: older servers cannot read `Content-Encoding: gzip` and ignore a row's `timestamp`.
+- Rows leave Redis only after the server took them; a lock lets one process upload at a time.
+- **Live mode:** "Go live" on the log UI's API logs page (`POST /api/v1/logs/live {minutes}`, at most 30) makes the collector upload about every 5 s until the time is up. The collector learns it from `liveMsLeft` in the reply to its next upload, so it starts within one `flushIntervalMs` and costs no extra requests. The state is in the server's memory, so a restart ends it.
+- At most `maxQueuedRows` (10 000) rows wait in Redis, then the oldest are dropped. A row over `maxRowBytes` (10 000) is queued without its bodies, so the queue stays under about 100 MB.
 
 Primary keys are **UUID v7** (time-ordered), generated in the app.
 
